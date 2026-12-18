@@ -152,9 +152,9 @@ pwsh -File ./publish.ps1
 | `NTEServerSwitch_v<版本号>_need-runtime.zip` | 需要安装 .NET 8 桌面运行时 | 约 0.7 MB |
 | `NTEServerSwitch_v<版本号>_self-contained.zip` | 免安装，解压即用 | 约 64 MB |
 
-压缩包文件名带版本号（如 `NTEServerSwitch_v1.2.1_self-contained.zip`），默认读取 csproj 里的 `Version`，也可以用 `./publish.ps1 -Version 1.2.1` 手动指定（`1.2.1-BETA` 这类带后缀的也认）。
+压缩包文件名带版本号（如 `NTEServerSwitch_v1.0.0_self-contained.zip`），默认读取 csproj 里的 `Version`，也可以用 `./publish.ps1 -Version 1.0.0` 手动指定（`1.0.0-BETA` 这类带后缀的也认）。
 
-版本号只写在 `NTEServerSwitch.csproj` 的 `<Version>` 一处：`AssemblyVersion` / `FileVersion` / `InformationalVersion` 都由它派生，脚本打包时会再 `-p:Version=` 传一遍，保证包名和 exe 里的一致。「关于」页显示的版本是运行时从程序集的 `InformationalVersion` 读的，所以 `dotnet build -p:Version=1.2.1-BETA` 编出来就显示 `1.2.1-BETA`，不需要改任何界面代码。
+版本号只写在 `NTEServerSwitch.csproj` 的 `<Version>` 一处：`AssemblyVersion` / `FileVersion` / `InformationalVersion` 都由它派生，脚本打包时会再 `-p:Version=` 传一遍，保证包名和 exe 里的一致。「关于」页显示的版本是运行时从程序集的 `InformationalVersion` 读的，所以 `dotnet build -p:Version=1.0.0` 编出来就显示 `1.0.0`，不需要改任何界面代码。
 
 主程序文件名是 `NTEServerSwitch.exe`（ASCII）。程序集名必须是纯 ASCII —— 中文 exe/dll 名在某些系统区域设置下会出现莫名其妙的加载问题，所以界面和日志保持中文，只有文件名用英文。
 
@@ -181,7 +181,7 @@ Release 的更新说明由 `.github/scripts/release-notes.ps1` 自动生成：�
 > 只写纯 PowerShell，不需要 Python。本地想预览更新说明：
 > 
 > ```powershell
-> pwsh -File .github/scripts/release-notes.ps1 -Repository VanillaNahida/NTEServerSwitch -Tag v1.2.0 -Version 1.2.0 -FromTag v1.0.0 -DistDir dist -OutFile release-notes.md
+> pwsh -File .github/scripts/release-notes.ps1 -Repository VanillaNahida/NTEServerSwitch -Tag v1.0.0 -Version 1.0.0 -FromTag v1.0.0 -DistDir dist -OutFile release-notes.md
 > ```
 
 ## 项目结构

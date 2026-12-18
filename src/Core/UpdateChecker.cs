@@ -52,14 +52,14 @@ namespace NTEServerSwitch.Core
             }
         }
 
-        /// <summary>当前版本的三段文本，例如 1.1.0。</summary>
+        /// <summary>当前版本的三段文本，例如 1.0.0。</summary>
         public static string CurrentVersionText
         {
             get { return Format(CurrentVersion); }
         }
 
         /// <summary>
-        /// 完整版本文本，例如 1.2.1-BETA —— 直接取程序集上的 InformationalVersion，
+        /// 完整版本文本，例如 1.0.0 —— 直接取程序集上的 InformationalVersion，
         /// 所以 csproj 里的 &lt;Version&gt; 或编译时的 -p:Version=... 传什么，界面上就显示什么。
         /// （AssemblyVersion 只有数字，带 -BETA 这类后缀的信息只存在于 InformationalVersion。）
         /// </summary>
