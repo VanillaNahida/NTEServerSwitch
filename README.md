@@ -8,6 +8,8 @@ _✨ 异环官服B服切换器 ✨_
 
 [![License](https://img.shields.io/badge/License-GPL-green.svg)](https://opensource.org/license/gpl-3.0) [![C#](https://img.shields.io/badge/C%23-10%2B-blue.svg)](https://learn.microsoft.com/en-us/dotnet/csharp/) [![NTEServerSwitch](https://img.shields.io/badge/NTEServerSwitch-Project-orange.svg)](https://github.com/VanillaNahida/NTEServerSwitch) [![GitHub](https://img.shields.io/badge/作者-VanillaNahida-blue)](https://github.com/Zhalslar)
 
+[![Listed in Awesome NTE](https://raw.githubusercontent.com/zzstar101/awesome-nte/main/assets/badge-listed.svg)](https://github.com/zzstar101/awesome-nte)
+
 </div>
 
 ## 简介
