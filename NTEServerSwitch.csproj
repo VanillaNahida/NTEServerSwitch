@@ -9,9 +9,11 @@
     <!-- 程序集名必须是纯 ASCII：中文 exe/dll 名在某些系统区域设置下会出现莫名其妙的加载问题 -->
     <AssemblyName>NTEServerSwitch</AssemblyName>
     <RootNamespace>NTEServerSwitch</RootNamespace>
-    <Version>1.2.1</Version>
-    <AssemblyVersion>1.2.1.0</AssemblyVersion>
-    <FileVersion>1.2.1.0</FileVersion>
+    <!-- 版本号只写这一处：AssemblyVersion / FileVersion / InformationalVersion 全由它派生，
+         编译时也可以用 dotnet build -p:Version=1.2.1-BETA 直接覆盖（关于页读的就是 InformationalVersion） -->
+    <Version>1.2.1-BETA</Version>
+    <!-- 不把 git 提交号拼到 InformationalVersion 后面，否则关于页会显示 1.2.1-BETA+3f9a1c2 -->
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <Company>哔哩哔哩@香草味的纳西妲喵</Company>
     <Product>异环官服B服切换器 哔哩哔哩@香草味的纳西妲喵</Product>
     <Description>《异环》官服B服切换工具</Description>

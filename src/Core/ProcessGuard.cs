@@ -18,6 +18,23 @@ namespace NTEServerSwitch.Core
             "NTEBrowser",
             "NTEWebBooster",
             "NTEErrRep",
+            // 国际服
+            "NTEGlobalLauncher",
+            "NTEGlobalUpdate",
+            "NTEGlobalGame",
+            "NTEGlobalBrowser",
+            "NTEGlobalWebBooster",
+            "NTEGlobalErrRep",
+            "GlobalLoginHelper",
+            // 台服
+            "NTETWLauncher",
+            "NTETWUpdate",
+            "NTETWGame",
+            "NTETWBrowser",
+            "NTETWWebBooster",
+            "NTETWErrRep",
+            // 三服都可能起的
+            "CrashClientReporter",
             "PCGamePlatform",
             "game_security_protection"
         };

@@ -1,5 +1,6 @@
 using System;
 using System.Globalization;
+using System.Reflection;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -55,6 +56,38 @@ namespace NTEServerSwitch.Core
         public static string CurrentVersionText
         {
             get { return Format(CurrentVersion); }
+        }
+
+        /// <summary>
+        /// 完整版本文本，例如 1.2.1-BETA —— 直接取程序集上的 InformationalVersion，
+        /// 所以 csproj 里的 &lt;Version&gt; 或编译时的 -p:Version=... 传什么，界面上就显示什么。
+        /// （AssemblyVersion 只有数字，带 -BETA 这类后缀的信息只存在于 InformationalVersion。）
+        /// </summary>
+        public static string CurrentVersionFullText
+        {
+            get
+            {
+                AssemblyInformationalVersionAttribute attribute =
+                    typeof(UpdateChecker).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>();
+                string text = attribute == null ? null : attribute.InformationalVersion;
+                if (!string.IsNullOrWhiteSpace(text))
+                {
+                    // SourceLink 会追加 +<提交号>，这里只保留主干
+                    int plus = text.IndexOf('+');
+                    if (plus >= 0)
+                    {
+                        text = text.Substring(0, plus);
+                    }
+
+                    text = text.Trim();
+                    if (text.Length > 0)
+                    {
+                        return text;
+                    }
+                }
+
+                return CurrentVersionText;
+            }
         }
 
         /// <summary>把任意写法（v1.2.0 / 1.2 / 1.2.0.0）归一成 1.2.0，交给 Version.TryParse。</summary>

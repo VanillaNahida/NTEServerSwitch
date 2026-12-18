@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
 using System.Threading;
@@ -19,14 +20,19 @@ namespace NTEServerSwitch.Core
         /// <summary>当前下载速度（字节/秒）；不是下载阶段时为 0。</summary>
         public double BytesPerSecond { get; set; }
 
-        public static SyncProgress Create(string stage, string detail, double fraction, double bytesPerSecond = 0)
+        /// <summary>是否把速度常驻显示在进度行上（下载阶段为 true，其余阶段为 false）。</summary>
+        public bool ShowSpeed { get; set; }
+
+        public static SyncProgress Create(string stage, string detail, double fraction, double bytesPerSecond = 0,
+                                          bool showSpeed = false)
         {
             return new SyncProgress
             {
                 Stage = stage,
                 Detail = detail ?? string.Empty,
                 Fraction = fraction,
-                BytesPerSecond = bytesPerSecond
+                BytesPerSecond = bytesPerSecond,
+                ShowSpeed = showSpeed
             };
         }
     }
@@ -54,6 +60,12 @@ namespace NTEServerSwitch.Core
 
     public sealed class SyncReport
     {
+        public SyncReport()
+        {
+            Channels = new Dictionary<ChannelId, ChannelCacheReport>();
+            DownloadFailed = new HashSet<ChannelId>();
+        }
+
         public bool Success { get; set; }
 
         public bool NetworkAvailable { get; set; }
@@ -64,29 +76,49 @@ namespace NTEServerSwitch.Core
 
         public bool VersionMatches { get; set; }
 
-        public string OfficialVersion { get; set; }
+        /// <summary>本地 Config.ini 认出来的当前区服，认不出来为 null。</summary>
+        public ServerChannel LocalChannel { get; set; }
 
-        public string BilibiliVersion { get; set; }
+        /// <summary>界面上拿来做版本提示的线上版本（优先本地那个区服）。</summary>
+        public string ReferenceVersion { get; set; }
 
-        public ChannelCacheReport Official { get; set; }
+        public Dictionary<ChannelId, ChannelCacheReport> Channels { get; private set; }
 
-        public ChannelCacheReport Bilibili { get; set; }
+        public HashSet<ChannelId> DownloadFailed { get; private set; }
 
         public CacheState State { get; set; }
 
-        public bool OfficialDownloadFailed { get; set; }
+        public string OfficialVersion
+        {
+            get { return VersionOf(ServerChannel.Official); }
+        }
 
-        public bool BilibiliDownloadFailed { get; set; }
+        public string BilibiliVersion
+        {
+            get { return VersionOf(ServerChannel.Bilibili); }
+        }
+
+        public string VersionOf(ServerChannel channel)
+        {
+            ChannelCacheReport info;
+            return channel != null && Channels.TryGetValue(channel.Id, out info) ? info.Version : null;
+        }
 
         public ChannelCacheReport ForChannel(ServerChannel channel)
         {
-            return channel != null && channel.Id == ChannelId.Bilibili ? Bilibili : Official;
+            ChannelCacheReport info;
+            if (channel != null && Channels.TryGetValue(channel.Id, out info))
+            {
+                return info;
+            }
+            return new ChannelCacheReport { Message = "尚未建立缓存" };
         }
     }
 
     /// <summary>
     /// 检查线上清单 → 重算差异集 → 下载进 sdkres。
-    /// 设计原则：任何失败都不能让切服功能变差，最差也要退回"只改配置文件"。
+    /// 设计原则：任何失败都不能让切服功能变差，最差也要退回"只改配置文件"；
+    /// 某个区的 CDN 挂了也不影响其它区，只是这个区没缓存、只能改配置。
     /// </summary>
     public sealed class ResourceSyncer : IDisposable
     {
@@ -108,86 +140,95 @@ namespace NTEServerSwitch.Core
                                                IProgress<SyncProgress> progress, CancellationToken token)
         {
             var report = new SyncReport { VersionMatches = true };
-            _officialFailed = false;
-            _bilibiliFailed = false;
             CacheState state = _cache.LoadState();
             report.State = state;
 
-            string launcherRoot = null;
+            string launcherRoot = GameInstall.FindLauncherRoot(gameRoot);
             IniFile localIni = null;
             if (!string.IsNullOrEmpty(gameRoot))
             {
-                launcherRoot = Path.Combine(gameRoot, "NTELauncher");
-                string configPath = Path.Combine(launcherRoot, "Config", "Config.ini");
-                if (File.Exists(configPath))
+                if (GameInstall.IsLauncherRoot(launcherRoot))
                 {
-                    try
+                    localIni = GameInstall.ReadConfig(launcherRoot);
+                    if (localIni != null)
                     {
-                        localIni = IniFile.Parse(TextFile.Read(configPath).Text);
                         string version = localIni.Get("VERSION", "Version");
                         report.LocalVersion = version == null ? string.Empty : version.Trim();
+                        report.LocalChannel = ServerChannel.FromBranch(localIni.Get("UPDATE_CONFIG", "Branch"))
+                                              ?? ServerChannel.FromLauncherFolder(localIni.Get("Gplauncher", "Name"));
                     }
-                    catch (Exception ex)
+                    else
                     {
-                        _log.Warn("读取本地 Config.ini 失败：" + ex.Message);
+                        _log.Warn("读取本地 Config.ini 失败：" + GameInstall.ConfigPath(launcherRoot));
                     }
                 }
                 else
                 {
-                    _log.Warn("没有找到本地 Config.ini：" + configPath);
+                    _log.Warn("没有找到本地 Config.ini：" + GameInstall.ConfigPath(launcherRoot));
                 }
             }
 
             Report(progress, "检查更新", "正在获取版本信息…", -1);
-            string officialUrl = Endpoints.VersionIniUrl(localIni, ServerChannel.Official);
-            string bilibiliUrl = Endpoints.VersionIniUrl(localIni, ServerChannel.Bilibili);
-            _log.Info("官服版本地址：" + officialUrl);
-            _log.Info("B服版本地址：" + bilibiliUrl);
-
-            VersionPair pair = await TryGetVersionsAsync(officialUrl, bilibiliUrl, token);
-            if (pair == null)
+            Dictionary<ChannelId, VersionInfo> versions = await GetVersionInfosAsync(token).ConfigureAwait(false);
+            if (versions.Count == 0)
             {
-                string backupOfficial = Endpoints.BackupVersionIniUrl(localIni, ServerChannel.Official);
-                string backupBilibili = Endpoints.BackupVersionIniUrl(localIni, ServerChannel.Bilibili);
-                _log.Warn("主 CDN 不可用，改用备用地址：" + backupOfficial);
-                Report(progress, "检查更新", "主服务器不可用，正在尝试备用地址…", -1);
-                pair = await TryGetVersionsAsync(backupOfficial, backupBilibili, token);
-                if (pair == null)
-                {
-                    report.Success = false;
-                    report.NetworkAvailable = false;
-                    report.Message = "无法连接更新服务器，本次只修改配置文件。";
-                    _log.Error(report.Message);
-                    Describe(report, state);
-                    return report;
-                }
+                report.Success = false;
+                report.NetworkAvailable = false;
+                report.Message = "无法连接更新服务器，本次只修改配置文件。";
+                _log.Error(report.Message);
+                Describe(report, state);
+                return report;
             }
-
-            VersionInfo officialVersion = pair.Official;
-            VersionInfo bilibiliVersion = pair.Bilibili;
 
             report.NetworkAvailable = true;
-            report.OfficialVersion = officialVersion.Version;
-            report.BilibiliVersion = bilibiliVersion.Version;
-            report.VersionMatches = string.IsNullOrEmpty(report.LocalVersion)
-                                    || string.Equals(report.LocalVersion, officialVersion.Version,
-                                                     StringComparison.OrdinalIgnoreCase);
-            if (!report.VersionMatches)
+            if (versions.Count < ServerChannel.All.Length)
             {
-                _log.Warn("本地版本 " + report.LocalVersion + " 与线上 " + officialVersion.Version +
-                          " 不一致，资源缓存将不生效；请先让启动器完成一次更新。");
+                _log.Warn("有 " + (ServerChannel.All.Length - versions.Count) + " 个区的清单没拿到，这些区本次只能改配置。");
             }
 
-            bool needRefresh = forceRefresh
-                               || !StateMatches(state, ServerChannel.Official, officialVersion)
-                               || !StateMatches(state, ServerChannel.Bilibili, bilibiliVersion)
-                               || CacheIncomplete(state);
+            VersionInfo reference;
+            if (report.LocalChannel != null && versions.TryGetValue(report.LocalChannel.Id, out reference))
+            {
+                report.ReferenceVersion = reference.Version;
+            }
+            else
+            {
+                VersionInfo official;
+                reference = versions.TryGetValue(ChannelId.Official, out official) ? official : FirstValue(versions);
+                report.ReferenceVersion = reference == null ? null : reference.Version;
+            }
+
+            report.VersionMatches = string.IsNullOrEmpty(report.LocalVersion) || MatchesAnyVersion(versions, report.LocalVersion);
+            if (!report.VersionMatches)
+            {
+                _log.Warn("本地版本 " + report.LocalVersion + " 与线上 " + (report.ReferenceVersion ?? "?") +
+                          " 不一致，资源缓存可能不生效；请先让启动器完成一次更新。");
+            }
+
+            bool needRefresh = forceRefresh;
+            foreach (ServerChannel channel in ServerChannel.All)
+            {
+                VersionInfo remote;
+                if (versions.TryGetValue(channel.Id, out remote) && !StateMatches(state, channel, remote))
+                {
+                    needRefresh = true;
+                }
+            }
+            if (!needRefresh && CacheIncomplete(state))
+            {
+                needRefresh = true;
+            }
+            if (versions.Count < 2)
+            {
+                // 差异集至少要两份清单才有意义，只有一个区时不做缓存。
+                needRefresh = false;
+            }
 
             if (needRefresh)
             {
                 try
                 {
-                    await RefreshAsync(launcherRoot, state, officialVersion, bilibiliVersion, report, progress, token);
+                    await RefreshAsync(launcherRoot, state, versions, report, progress, token).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
                 {
@@ -205,11 +246,11 @@ namespace NTEServerSwitch.Core
             }
             else
             {
-                _log.Success("资源缓存已是最新（官服 " + officialVersion.Version + "）。");
+                _log.Success("资源缓存已是最新（" + (report.ReferenceVersion ?? "?") + "）。");
             }
 
             Describe(report, state);
-            report.Success = !report.OfficialDownloadFailed && !report.BilibiliDownloadFailed;
+            report.Success = report.DownloadFailed.Count == 0;
             if (!report.Success)
             {
                 report.Message = "部分资源下载失败，切服时会跳过缺失的文件。";
@@ -217,19 +258,71 @@ namespace NTEServerSwitch.Core
             return report;
         }
 
-        private async Task<VersionPair> TryGetVersionsAsync(string officialUrl, string bilibiliUrl,
-                                                           CancellationToken token)
+        private static VersionInfo FirstValue(Dictionary<ChannelId, VersionInfo> versions)
+        {
+            foreach (VersionInfo info in versions.Values)
+            {
+                return info;
+            }
+            return null;
+        }
+
+        private static bool MatchesAnyVersion(Dictionary<ChannelId, VersionInfo> versions, string localVersion)
+        {
+            foreach (VersionInfo info in versions.Values)
+            {
+                if (string.Equals(localVersion, info.Version, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /// <summary>四个区并发取 Version.ini；主 CDN 失败的再用备用 CDN 试一次。</summary>
+        private async Task<Dictionary<ChannelId, VersionInfo>> GetVersionInfosAsync(CancellationToken token)
+        {
+            var versions = new Dictionary<ChannelId, VersionInfo>();
+
+            var first = new List<Task>();
+            foreach (ServerChannel channel in ServerChannel.All)
+            {
+                string url = Endpoints.VersionIniUrl(channel);
+                _log.Info(channel.DisplayName + " 版本地址：" + url);
+                first.Add(FetchVersionAsync(channel, url, versions, token));
+            }
+            await Task.WhenAll(first).ConfigureAwait(false);
+
+            var retry = new List<Task>();
+            foreach (ServerChannel channel in ServerChannel.All)
+            {
+                if (versions.ContainsKey(channel.Id))
+                {
+                    continue;
+                }
+                string url = Endpoints.BackupVersionIniUrl(channel);
+                _log.Warn(channel.DisplayName + " 主 CDN 不可用，改用备用地址：" + url);
+                retry.Add(FetchVersionAsync(channel, url, versions, token));
+            }
+            if (retry.Count > 0)
+            {
+                await Task.WhenAll(retry).ConfigureAwait(false);
+            }
+            return versions;
+        }
+
+        private async Task FetchVersionAsync(ServerChannel channel, string url,
+                                             Dictionary<ChannelId, VersionInfo> versions, CancellationToken token)
         {
             try
             {
-                Task<string> officialTask = _client.GetStringAsync(officialUrl, token);
-                Task<string> bilibiliTask = _client.GetStringAsync(bilibiliUrl, token);
-                await Task.WhenAll(officialTask, bilibiliTask).ConfigureAwait(false);
-                return new VersionPair
+                string text = await _client.GetStringAsync(url, token).ConfigureAwait(false);
+                VersionInfo info = VersionInfo.Parse(text, url);
+                lock (versions)
                 {
-                    Official = VersionInfo.Parse(officialTask.Result, officialUrl),
-                    Bilibili = VersionInfo.Parse(bilibiliTask.Result, bilibiliUrl)
-                };
+                    versions[channel.Id] = info;
+                }
+                _log.Info(channel.DisplayName + " 线上版本：" + info.Version + "（" + info.FileListUrl + "）");
             }
             catch (OperationCanceledException)
             {
@@ -237,16 +330,8 @@ namespace NTEServerSwitch.Core
             }
             catch (Exception ex)
             {
-                _log.Warn("获取版本信息失败：" + ex.Message);
-                return null;
+                _log.Warn(channel.DisplayName + " 获取版本信息失败：" + ex.Message);
             }
-        }
-
-        private sealed class VersionPair
-        {
-            public VersionInfo Official { get; set; }
-
-            public VersionInfo Bilibili { get; set; }
         }
 
         /// <summary>缓存里少了文件（被手动删掉/上次下载失败）也要重建。</summary>
@@ -283,26 +368,59 @@ namespace NTEServerSwitch.Core
                                  StringComparison.OrdinalIgnoreCase);
         }
 
-        private async Task RefreshAsync(string launcherRoot, CacheState state, VersionInfo officialVersion,
-                                        VersionInfo bilibiliVersion, SyncReport report,
+        private async Task RefreshAsync(string launcherRoot, CacheState state,
+                                        Dictionary<ChannelId, VersionInfo> versions, SyncReport report,
                                         IProgress<SyncProgress> progress, CancellationToken token)
         {
             Report(progress, "检查更新", "正在下载文件清单…", -1);
-            string officialXml = await _client.GetStringAsync(officialVersion.FileListUrl, token).ConfigureAwait(false);
-            string bilibiliXml = await _client.GetStringAsync(bilibiliVersion.FileListUrl, token).ConfigureAwait(false);
-            FileList officialList = FileList.Parse(officialXml, officialVersion.FileListUrl);
-            FileList bilibiliList = FileList.Parse(bilibiliXml, bilibiliVersion.FileListUrl);
-            _log.Info("文件清单：官服 " + officialList.Files.Count + " 个文件，B服 " + bilibiliList.Files.Count + " 个文件。");
 
-            ManifestDiff diff = ManifestDiff.Compute(officialList, bilibiliList);
-            _log.Info("差异集：官服需缓存 " + diff.OfficialFiles.Count + " 个文件，B服需缓存 " +
-                      diff.BilibiliFiles.Count + " 个文件。");
+            var lists = new Dictionary<ServerChannel, FileList>();
+            foreach (ServerChannel channel in ServerChannel.All)
+            {
+                VersionInfo version;
+                if (!versions.TryGetValue(channel.Id, out version))
+                {
+                    continue;
+                }
+                try
+                {
+                    string xml = await _client.GetStringAsync(version.FileListUrl, token).ConfigureAwait(false);
+                    lists[channel] = FileList.Parse(xml, version.FileListUrl);
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    _log.Warn(channel.DisplayName + " 清单下载失败：" + ex.Message);
+                }
+            }
 
+            if (lists.Count < 2)
+            {
+                throw new InvalidDataException("可用文件清单不足两份，无法计算差异集。");
+            }
+
+            foreach (KeyValuePair<ServerChannel, FileList> pair in lists)
+            {
+                _log.Info("文件清单：" + pair.Key.DisplayName + " " + pair.Value.Files.Count + " 个文件。");
+            }
+
+            Dictionary<ChannelId, ChannelPlan> plans = ManifestDiff.Compute(lists);
             var newState = new CacheState();
-            newState.SetChannel(ServerChannel.Official,
-                                BuildChannelState(officialVersion, officialList, diff.OfficialFiles, diff.OfficialRemovePaths));
-            newState.SetChannel(ServerChannel.Bilibili,
-                                BuildChannelState(bilibiliVersion, bilibiliList, diff.BilibiliFiles, diff.BilibiliRemovePaths));
+            foreach (KeyValuePair<ServerChannel, FileList> pair in lists)
+            {
+                ChannelPlan plan;
+                if (!plans.TryGetValue(pair.Key.Id, out plan))
+                {
+                    continue;
+                }
+                _log.Info("差异集：" + pair.Key.DisplayName + " 需缓存 " + plan.Files.Count +
+                          " 个文件、切换时删除 " + plan.RemovePaths.Count + " 个。");
+                newState.SetChannel(pair.Key,
+                                    BuildChannelState(versions[pair.Key.Id], pair.Value, plan.Files, plan.RemovePaths));
+            }
 
             Report(progress, "检查缓存", "正在核对本地已有文件…", -1);
             int seeded = SeedFromLocal(launcherRoot, newState);
@@ -315,6 +433,7 @@ namespace NTEServerSwitch.Core
                 {
                     continue;
                 }
+                string directoryUrl = Endpoints.DirectoryUrl(versions[channel.Id].FileListUrl);
                 foreach (CacheFileEntry entry in cached.Files)
                 {
                     // 待下载判定用完整哈希：宁可多算一次 MD5，也不要拿错文件去覆盖游戏。
@@ -324,8 +443,7 @@ namespace NTEServerSwitch.Core
                         {
                             Channel = channel,
                             Entry = entry,
-                            DirectoryUrl = Endpoints.DirectoryUrl(
-                                channel.Id == ChannelId.Bilibili ? bilibiliVersion.FileListUrl : officialVersion.FileListUrl)
+                            DirectoryUrl = directoryUrl
                         });
                     }
                 }
@@ -339,6 +457,9 @@ namespace NTEServerSwitch.Core
             _log.Info("待下载 " + pending.Count + " 个文件，约 " + PathUtil.FormatBytes(totalZip) + "。");
 
             AppPaths.EnsureDirectory(_cache.TempDirectory);
+            // 整段下载共用一个计量器：界面上显示的是这一轮所有文件加起来的实际吞吐，
+            // 换文件时不会清零，也就不会出现"速度一闪就没"的情况。
+            var meter = new DownloadMeter();
             long done = 0;
             foreach (DownloadItem item in pending)
             {
@@ -347,10 +468,15 @@ namespace NTEServerSwitch.Core
                 double fraction = totalZip > 0 ? Math.Min(0.99, (double)done / totalZip) : -1;
                 double itemSpan = totalZip > 0 ? (double)itemBytes / totalZip : 0;
                 Report(progress, "下载资源",
-                       item.Channel.DisplayName + "：" + item.Entry.Path, fraction);
+                       item.Channel.DisplayName + "：" + item.Entry.Path, fraction,
+                       meter.BytesPerSecond, true);
                 try
                 {
-                    await DownloadOneAsync(item, progress, fraction, itemSpan, token).ConfigureAwait(false);
+                    long received = await DownloadOneAsync(item, progress, fraction, itemSpan, meter, done, token)
+                        .ConfigureAwait(false);
+                    // 小文件可能整个下载过程都没到 250ms 的采样点，这里补一次，
+                    // 保证下一行进度里的速度是刚算出来的真实值而不是 0。
+                    meter.Sample(done + received);
                 }
                 catch (OperationCanceledException)
                 {
@@ -392,7 +518,7 @@ namespace NTEServerSwitch.Core
         }
 
         private static ChannelCacheState BuildChannelState(VersionInfo version, FileList list,
-                                                          List<ManifestFileEntry> files, List<string> removePaths)
+                                                           List<ManifestFileEntry> files, List<string> removePaths)
         {
             var state = new ChannelCacheState
             {
@@ -468,8 +594,9 @@ namespace NTEServerSwitch.Core
             return seeded;
         }
 
-        private async Task DownloadOneAsync(DownloadItem item, IProgress<SyncProgress> progress,
-                                          double fractionBase, double fractionSpan, CancellationToken token)
+        private async Task<long> DownloadOneAsync(DownloadItem item, IProgress<SyncProgress> progress,
+                                                  double fractionBase, double fractionSpan, DownloadMeter meter,
+                                                  long completedBytes, CancellationToken token)
         {
             string destination = _cache.CachedPath(item.Channel, item.Entry);
             if (destination == null)
@@ -493,11 +620,11 @@ namespace NTEServerSwitch.Core
                                                           : Math.Min(0.99, fractionBase + span);
                                        Report(progress, "下载资源",
                                               item.Channel.DisplayName + "：" + item.Entry.Path,
-                                              value, p.BytesPerSecond);
+                                              value, meter.Sample(completedBytes + p.Received), true);
                                    });
             try
             {
-                await _client.DownloadAsync(url, zipPath, itemProgress, token).ConfigureAwait(false);
+                long received = await _client.DownloadAsync(url, zipPath, itemProgress, token).ConfigureAwait(false);
 
                 if (!string.IsNullOrEmpty(item.Entry.ZipMd5))
                 {
@@ -518,6 +645,7 @@ namespace NTEServerSwitch.Core
 
                 _log.Info("已缓存 " + item.Channel.DisplayName + " " + item.Entry.Path +
                           "（" + PathUtil.FormatBytes(item.Entry.Size) + "）");
+                return received;
             }
             catch
             {
@@ -527,6 +655,39 @@ namespace NTEServerSwitch.Core
             finally
             {
                 TryDeleteFile(zipPath);
+            }
+        }
+
+        /// <summary>
+        /// 一轮下载的总吞吐计量器：把「已完成文件的字节数 + 当前文件已接收字节数」合起来算，
+        /// 每来一次下载回调做一次指数平滑，得到的是整体下载速度而不是单个文件的速度。
+        /// </summary>
+        private sealed class DownloadMeter
+        {
+            private readonly Stopwatch _clock = Stopwatch.StartNew();
+            private double _smoothed;
+            private long _lastBytes;
+            private double _lastSeconds;
+
+            public double BytesPerSecond
+            {
+                get { return _smoothed; }
+            }
+
+            public double Sample(long totalBytes)
+            {
+                double elapsed = _clock.Elapsed.TotalSeconds;
+                double delta = elapsed - _lastSeconds;
+                if (delta < 0.2)
+                {
+                    return _smoothed;
+                }
+                long gained = totalBytes - _lastBytes;
+                double instant = gained > 0 ? gained / delta : 0;
+                _smoothed = _smoothed <= 0 ? instant : _smoothed * 0.7 + instant * 0.3;
+                _lastBytes = totalBytes;
+                _lastSeconds = elapsed;
+                return _smoothed;
             }
         }
 
@@ -564,12 +725,15 @@ namespace NTEServerSwitch.Core
 
         private void Describe(SyncReport report, CacheState state)
         {
-            report.Official = DescribeChannel(state, ServerChannel.Official);
-            report.Bilibili = DescribeChannel(state, ServerChannel.Bilibili);
+            report.Channels.Clear();
+            foreach (ServerChannel channel in ServerChannel.All)
+            {
+                report.Channels[channel.Id] = DescribeChannel(report, state, channel);
+            }
             report.State = state;
         }
 
-        private ChannelCacheReport DescribeChannel(CacheState state, ServerChannel channel)
+        private ChannelCacheReport DescribeChannel(SyncReport report, CacheState state, ServerChannel channel)
         {
             var info = new ChannelCacheReport();
             ChannelCacheState cached = state.GetChannel(channel);
@@ -594,38 +758,24 @@ namespace NTEServerSwitch.Core
             info.TotalBytes = total;
             info.ReadyBytes = ready;
             info.Ready = missing == 0;
-            info.DownloadFailed = channel.Id == ChannelId.Bilibili
-                                      ? _bilibiliFailed
-                                      : _officialFailed;
+            info.DownloadFailed = report.DownloadFailed.Contains(channel.Id);
             info.Message = info.Ready
                 ? cached.Files.Count + " 个文件 / " + PathUtil.FormatBytes(total)
                 : "缺 " + missing + " 个文件";
             return info;
         }
 
-        private bool _officialFailed;
-        private bool _bilibiliFailed;
-
-        private void SetDownloadFailed(SyncReport report, ServerChannel channel)
+        private static void SetDownloadFailed(SyncReport report, ServerChannel channel)
         {
-            if (channel.Id == ChannelId.Bilibili)
-            {
-                _bilibiliFailed = true;
-                report.BilibiliDownloadFailed = true;
-            }
-            else
-            {
-                _officialFailed = true;
-                report.OfficialDownloadFailed = true;
-            }
+            report.DownloadFailed.Add(channel.Id);
         }
 
         private static void Report(IProgress<SyncProgress> progress, string stage, string detail, double fraction,
-                                   double bytesPerSecond = 0)
+                                   double bytesPerSecond = 0, bool showSpeed = false)
         {
             if (progress != null)
             {
-                progress.Report(SyncProgress.Create(stage, detail, fraction, bytesPerSecond));
+                progress.Report(SyncProgress.Create(stage, detail, fraction, bytesPerSecond, showSpeed));
             }
         }
 

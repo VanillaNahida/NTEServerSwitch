@@ -25,20 +25,20 @@
         </Image>
 
         <TextBlock Grid.Row="1"
-                   Text="《异环》官服B服切换器"
+                   Text="《异环》多服切换器"
                    FontSize="16" FontWeight="Bold"
                    HorizontalAlignment="Center"
                    Margin="0,5,0,5"/>
 
         <TextBlock Grid.Row="2"
                    x:Name="VersionText"
-                   Text="版本：1.2.1"
+                   Text="版本："
                    FontSize="14"
                    HorizontalAlignment="Center"
                    Margin="0,0,0,5"/>
 
         <TextBlock Grid.Row="3"
-                   Text="一个用来快捷切换《异环》官服B服的小工具，使用C#原生开发。&#10;切换时会用本地 sdkres 资源替换对应渠道的文件，并清理另一个渠道多出来的文件。"
+                   Text="一个用来快捷切换《异环》官服/B服/国际服/台服的小工具，使用C#原生开发。&#10;切换时会用本地 sdkres 资源替换对应渠道的文件，并清理其它渠道多出来的文件。"
                    FontSize="12" Foreground="Gray"
                    HorizontalAlignment="Center"
                    Margin="0,0,0,15" TextWrapping="Wrap" TextAlignment="Center"/>

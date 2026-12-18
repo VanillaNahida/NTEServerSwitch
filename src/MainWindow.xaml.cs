@@ -17,7 +17,6 @@ namespace NTEServerSwitch
             @"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\YH";
 
         private const string InstallLocationValue = "InstallLocation";
-        private const string ConfigFileName = "Config.ini";
 
         private readonly ResourceCache _cache = new ResourceCache();
         private readonly LogService _log = LogService.Instance;
@@ -142,8 +141,8 @@ namespace NTEServerSwitch
                 return candidate;
             }
 
-            // 用户可能直接选到了 NTELauncher 目录
-            if (string.Equals(Path.GetFileName(candidate), "NTELauncher", StringComparison.OrdinalIgnoreCase))
+            // 用户可能直接选到了启动器目录（NTELauncher / NTEGlobalLauncher / NTETWLauncher…）
+            if (ServerChannel.FromLauncherFolder(Path.GetFileName(candidate)) != null)
             {
                 string parent = Path.GetDirectoryName(candidate);
                 if (!string.IsNullOrEmpty(parent) && HasConfig(parent))
@@ -160,20 +159,23 @@ namespace NTEServerSwitch
             {
                 return false;
             }
-            return File.Exists(Path.Combine(gameRoot, "NTELauncher", "Config", ConfigFileName));
+            return GameInstall.FindLauncherRoot(gameRoot) != null;
         }
 
         private void ApplyGamePath(string path)
         {
             _gamePath = path ?? string.Empty;
             GamePathTextBox.Text = string.IsNullOrEmpty(_gamePath) ? "（未检测到游戏目录）" : _gamePath;
+            // 没有游戏目录时按钮直接置灰，省得点了才发现没地方可启动
+            LaunchGameButton.IsEnabled = !_busy && !string.IsNullOrEmpty(_gamePath);
+            RefreshShortcutButton.IsEnabled = !_busy && !string.IsNullOrEmpty(_gamePath);
         }
 
         private void SelectPathButton_Click(object sender, RoutedEventArgs e)
         {
             using (var dialog = new System.Windows.Forms.FolderBrowserDialog())
             {
-                dialog.Description = "请选择《异环》的安装目录（包含 NTELauncher 文件夹的那一层）";
+                dialog.Description = "请选择《异环》的安装目录（包含启动器文件夹的那一层）";
                 dialog.UseDescriptionForTitle = true;
                 if (!string.IsNullOrEmpty(_gamePath) && Directory.Exists(_gamePath))
                 {
@@ -189,7 +191,7 @@ namespace NTEServerSwitch
                 if (string.IsNullOrEmpty(normalized))
                 {
                     MessageBox.Show(this,
-                                    "这个目录里没有 NTELauncher\\Config\\Config.ini，请重新选择。",
+                                    "这个目录里没有启动器的 Config\\Config.ini，请重新选择。",
                                     "目录无效", MessageBoxButton.OK, MessageBoxImage.Warning);
                     return;
                 }
@@ -205,33 +207,25 @@ namespace NTEServerSwitch
 
         private void UpdateServerStatus()
         {
-            Brush officialBrush = CreateBrush(ServerChannel.Official.AccentColor);
-            Brush bilibiliBrush = CreateBrush(ServerChannel.Bilibili.AccentColor);
-
-            string configPath = string.IsNullOrEmpty(_gamePath)
-                                    ? null
-                                    : Path.Combine(_gamePath, "NTELauncher", "Config", ConfigFileName);
-
-            if (configPath == null || !File.Exists(configPath))
+            string launcherRoot = GameInstall.FindLauncherRoot(_gamePath);
+            if (!GameInstall.IsLauncherRoot(launcherRoot))
             {
                 ServerStatusText.Text = "未检测到游戏";
                 ServerStatusText.Foreground = Brushes.Gray;
                 return;
             }
 
-            try
+            ServerChannel current = GameInstall.DetectChannel(launcherRoot);
+            if (current == null)
             {
-                string content = File.ReadAllText(configPath);
-                bool isBilibili = content.IndexOf("publish_ob_B", StringComparison.Ordinal) >= 0;
-                ServerStatusText.Text = isBilibili ? "当前服务器：B服" : "当前服务器：官服";
-                ServerStatusText.Foreground = isBilibili ? bilibiliBrush : officialBrush;
-            }
-            catch (Exception ex)
-            {
-                _log.Warn("读取 Config.ini 失败：" + ex.Message);
-                ServerStatusText.Text = "无法读取配置";
+                // 配置能读到但认不出渠道：多半是用户刚改过，或官方换了字段。
+                ServerStatusText.Text = "当前服务器：未知";
                 ServerStatusText.Foreground = Brushes.Gray;
+                return;
             }
+
+            ServerStatusText.Text = "当前服务器：" + current.DisplayName;
+            ServerStatusText.Foreground = CreateBrush(current.AccentColor);
         }
 
         private void ShowStateFromDisk()
@@ -239,6 +233,8 @@ namespace NTEServerSwitch
             _state = _cache.LoadState();
             OfficialCacheText.Text = BuildCacheLine(ServerChannel.Official, _state);
             BilibiliCacheText.Text = BuildCacheLine(ServerChannel.Bilibili, _state);
+            GlobalCacheText.Text = BuildCacheLine(ServerChannel.Global, _state);
+            TaiwanCacheText.Text = BuildCacheLine(ServerChannel.Taiwan, _state);
         }
 
         private string BuildCacheLine(ServerChannel channel, CacheState state)
@@ -266,6 +262,8 @@ namespace NTEServerSwitch
             }
             OfficialCacheText.Text = BuildCacheLine(ServerChannel.Official, report.State);
             BilibiliCacheText.Text = BuildCacheLine(ServerChannel.Bilibili, report.State);
+            GlobalCacheText.Text = BuildCacheLine(ServerChannel.Global, report.State);
+            TaiwanCacheText.Text = BuildCacheLine(ServerChannel.Taiwan, report.State);
         }
 
         private static Brush CreateBrush(string color)
@@ -293,6 +291,10 @@ namespace NTEServerSwitch
             SelectPathButton.IsEnabled = !busy;
             SwitchToOfficialButton.IsEnabled = !busy;
             SwitchToBButton.IsEnabled = !busy;
+            SwitchToGlobalButton.IsEnabled = !busy;
+            SwitchToTaiwanButton.IsEnabled = !busy;
+            LaunchGameButton.IsEnabled = !busy && !string.IsNullOrEmpty(_gamePath);
+            RefreshShortcutButton.IsEnabled = !busy && !string.IsNullOrEmpty(_gamePath);
             RefreshCacheButton.IsEnabled = !busy;
             WorkProgressBar.Visibility = busy ? Visibility.Visible : Visibility.Collapsed;
             if (!busy)
@@ -324,10 +326,13 @@ namespace NTEServerSwitch
             }
             // 顺序固定为「阶段 · 速度：x MB/s · 明细」：明细是文件路径，一直在变，
             // 速度夹在中间不会跟着路径长度来回移动，读起来也不费劲。
+            // 下载阶段速度常驻（哪怕这一刻还没采样出来），不要一闪一闪的。
             string text = progress.Stage;
-            if (progress.BytesPerSecond > 0.5)
+            if (progress.ShowSpeed || progress.BytesPerSecond > 0.5)
             {
-                text += " · 速度：" + PathUtil.FormatBytes((long)progress.BytesPerSecond) + "/s";
+                text += progress.BytesPerSecond > 0.5
+                            ? " · 速度：" + PathUtil.FormatBytes((long)progress.BytesPerSecond) + "/s"
+                            : " · 速度：—";
             }
             if (!string.IsNullOrEmpty(progress.Detail))
             {
@@ -375,7 +380,7 @@ namespace NTEServerSwitch
                 return;
             }
 
-            string current = UpdateChecker.CurrentVersionText;
+            string current = UpdateChecker.CurrentVersionFullText;
             if (!UpdateChecker.IsNewer(release.TagName, UpdateChecker.CurrentVersion))
             {
                 _log.Info("已是最新版本：" + current + "（远端 " + release.Version + "）。");
@@ -508,6 +513,32 @@ namespace NTEServerSwitch
             await SwitchAsync(ServerChannel.Bilibili);
         }
 
+        private async void SwitchToGlobalButton_Click(object sender, RoutedEventArgs e)
+        {
+            await SwitchAsync(ServerChannel.Global);
+        }
+
+        private async void SwitchToTaiwanButton_Click(object sender, RoutedEventArgs e)
+        {
+            await SwitchAsync(ServerChannel.Taiwan);
+        }
+
+        /// <summary>差异缓存的体量，只用来给用户一个心理预期。</summary>
+        private static string EstimateText(ServerChannel channel)
+        {
+            switch (channel.Id)
+            {
+                case ChannelId.Bilibili:
+                    return "B服约 241 MB";
+                case ChannelId.Global:
+                    return "国际服约 142 MB";
+                case ChannelId.Taiwan:
+                    return "台服约 117 MB";
+                default:
+                    return "官服约 55 MB";
+            }
+        }
+
         private async Task SwitchAsync(ServerChannel target)
         {
             if (_busy)
@@ -531,7 +562,7 @@ namespace NTEServerSwitch
             if (report != null && !report.VersionMatches && !string.IsNullOrEmpty(report.LocalVersion))
             {
                 MessageBoxResult answer = MessageBox.Show(this,
-                    "本地游戏版本 " + report.LocalVersion + " 与线上版本 " + report.OfficialVersion + " 不一致。\n\n" +
+                    "本地游戏版本 " + report.LocalVersion + " 与线上版本 " + report.ReferenceVersion + " 不一致。\n\n" +
                     "为避免文件版本错配，这次只会修改配置文件，不会替换游戏文件。\n" +
                     "建议先启动一次启动器完成更新，再回来切换。\n\n是否继续？",
                     "版本不一致", MessageBoxButton.YesNo, MessageBoxImage.Warning);
@@ -547,8 +578,9 @@ namespace NTEServerSwitch
             if (!cacheReady)
             {
                 MessageBoxResult answer = MessageBox.Show(this,
-                    target.DisplayName + " 的资源缓存还没有准备好。\n\n" +
-                    "选择「是」现在联网下载（官服约 55 MB / B服约 241 MB），\n" +
+                    target.DisplayName + " 的资源缓存还没有准备好" +
+                    (cacheReport == null ? "" : "（" + cacheReport.Message + "）") + "。\n\n" +
+                    "选择「是」现在联网下载（" + EstimateText(target) + "），\n" +
                     "选择「否」只修改配置文件（游戏文件不会被替换，体积也不会减少）。\n\n是否现在下载？",
                     "资源缓存不完整", MessageBoxButton.YesNo, MessageBoxImage.Question);
                 if (answer == MessageBoxResult.Yes)
@@ -625,11 +657,118 @@ namespace NTEServerSwitch
             }
 
             SetStatus(result.Message);
+            // 切完服启动器换了，快捷方式跟着改，省得用户点开旧图标发现文件不在了
+            RefreshShortcutsQuiet(target);
             if (result.Failed > 0)
             {
                 MessageBox.Show(this,
                                 result.Message + "\n\n有 " + result.Failed + " 个文件处理失败，详情见日志窗口。",
                                 "部分文件处理失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+        }
+
+        // ---------- 启动游戏 ----------
+
+        private void LaunchGameButton_Click(object sender, RoutedEventArgs e)
+        {
+            if (_busy)
+            {
+                return;
+            }
+            if (string.IsNullOrEmpty(_gamePath) || !HasConfig(_gamePath))
+            {
+                MessageBox.Show(this, "请先选择正确的游戏目录。", "无法启动游戏",
+                                MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
+            // 按本地 Config.ini 认当前区服，优先启动对应那个 exe（同一目录里可能躺着好几个区的启动器）
+            ServerChannel current = GameInstall.DetectChannel(GameInstall.FindLauncherRoot(_gamePath));
+            string executable = GameLauncher.Find(_gamePath, current);
+            if (string.IsNullOrEmpty(executable))
+            {
+                _log.Warn("在游戏目录里没有找到启动器：" + _gamePath);
+                MessageBox.Show(this,
+                                "在游戏目录里没有找到 NTELauncher.exe、NTEGlobalLauncher.exe 或 NTETWLauncher.exe。" + Environment.NewLine +
+                                Environment.NewLine + "请确认选择的目录是否正确。",
+                                "没有找到启动器", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
+            try
+            {
+                GameLauncher.Start(executable);
+                // 启动器会接着拉更新、起游戏，切服器先让开，别挡在前面
+                WindowState = WindowState.Minimized;
+                _log.Info("已启动启动器：" + executable);
+                SetStatus("已启动 " + Path.GetFileName(executable) + "。");
+            }
+            catch (Exception ex)
+            {
+                _log.Exception("启动启动器失败：" + executable, ex);
+                MessageBox.Show(this, "启动 " + Path.GetFileName(executable) + " 失败：" + ex.Message,
+                                "启动失败", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+        }
+
+        // ---------- 刷新快捷方式 ----------
+
+        private void RefreshShortcutButton_Click(object sender, RoutedEventArgs e)
+        {
+            if (_busy)
+            {
+                return;
+            }
+            if (string.IsNullOrEmpty(_gamePath) || !HasConfig(_gamePath))
+            {
+                MessageBox.Show(this, "请先选择正确的游戏目录。", "无法刷新快捷方式",
+                                MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
+            ServerChannel current = GameInstall.DetectChannel(GameInstall.FindLauncherRoot(_gamePath));
+            if (current == null)
+            {
+                // 认不出渠道也照常刷新，按官服猜一个总比留着断链强
+                current = ServerChannel.Official;
+            }
+
+            try
+            {
+                ShortcutRefreshReport report = ShortcutManager.Refresh(_gamePath, current);
+                _log.Info("刷新快捷方式（" + current.DisplayName + "）：" + report.Describe());
+                MessageBox.Show(this, report.Describe(), "刷新快捷方式",
+                                MessageBoxButton.OK, MessageBoxImage.Information);
+                SetStatus(report.Describe());
+            }
+            catch (Exception ex)
+            {
+                _log.Exception("刷新快捷方式失败：", ex);
+                MessageBox.Show(this, "刷新快捷方式失败：" + ex.Message + Environment.NewLine + Environment.NewLine +
+                                      "详细信息见日志窗口。",
+                                "刷新失败", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+        }
+
+        /// <summary>切服成功后自动调用：把桌面/开始菜单里指向游戏的快捷方式改到新渠道的启动器。</summary>
+        private void RefreshShortcutsQuiet(ServerChannel channel)
+        {
+            try
+            {
+                ShortcutRefreshReport report = ShortcutManager.Refresh(_gamePath, channel);
+                if (report.Paths.Count > 0)
+                {
+                    _log.Info("已同步快捷方式（" + channel.DisplayName + "）：" + report.Describe());
+                }
+                else if (!string.IsNullOrEmpty(report.Target))
+                {
+                    _log.Warn("没有可同步的快捷方式：" + report.Describe());
+                }
+            }
+            catch (Exception ex)
+            {
+                // 快捷方式是锦上添花，失败了别打断切服流程
+                _log.Warn("自动刷新快捷方式失败：" + ex.Message);
             }
         }
 

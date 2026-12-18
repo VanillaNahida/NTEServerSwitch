@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     根据 Conventional Commits 生成 GitHub Release 说明，并在末尾附上下载表格。
 .DESCRIPTION

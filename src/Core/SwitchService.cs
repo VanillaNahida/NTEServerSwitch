@@ -61,9 +61,9 @@ namespace NTEServerSwitch.Core
                 return report;
             }
 
-            string launcherRoot = Path.Combine(gameRoot, "NTELauncher");
-            string configPath = Path.Combine(launcherRoot, "Config", "Config.ini");
-            if (!File.Exists(configPath))
+            string launcherRoot = GameInstall.FindLauncherRoot(gameRoot);
+            string configPath = GameInstall.ConfigPath(launcherRoot);
+            if (!GameInstall.IsLauncherRoot(launcherRoot))
             {
                 report.Message = "找不到配置文件：" + configPath;
                 _log.Error(report.Message);
@@ -292,30 +292,8 @@ namespace NTEServerSwitch.Core
                 TextDocument document = TextFile.Read(configPath);
                 IniFile ini = IniFile.Parse(document.Text);
 
-                if (target.Id == ChannelId.Bilibili)
-                {
-                    ini.Ensure("General", "Partner", "123");
-                }
-                else
-                {
-                    if (ini.Remove("General", "Partner"))
-                    {
-                        _log.Info("已移除 Partner=123。");
-                    }
-                }
-
-                string versionUrl = ini.Get("VERSION", "VersionInfoFileURL");
-                if (!string.IsNullOrEmpty(versionUrl))
-                {
-                    ini.Set("VERSION", "VersionInfoFileURL", Endpoints.BuildBranchUrl(versionUrl, target));
-                }
-                string backupUrl = ini.Get("UPDATE_CONFIG", "BackupVersionURL");
-                if (!string.IsNullOrEmpty(backupUrl))
-                {
-                    ini.Set("UPDATE_CONFIG", "BackupVersionURL", Endpoints.BuildBranchUrl(backupUrl, target));
-                }
-                ini.Set("VERSION", "serialNumber", target.SerialNumberText);
-                ini.Set("UPDATE_CONFIG", "Branch", target.Branch);
+                // 按渠道把「跟区服绑定」的键全部改对（取值照抄各区原版 Config.ini）
+                ChannelProfile.Apply(ini, target);
 
                 document.Text = ini.ToText();
                 TextFile.Write(configPath, document);

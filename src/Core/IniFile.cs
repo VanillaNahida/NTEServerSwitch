@@ -42,6 +42,11 @@ namespace NTEServerSwitch.Core
             {
                 return Raw ?? string.Empty;
             }
+            if (Kind == IniLineKind.Section)
+            {
+                // 新建的节标题必须渲染成 [名字]，否则会退化成一个等号。
+                return "[" + (SectionName ?? string.Empty) + "]";
+            }
             return (KeyPrefix ?? string.Empty) + (Key ?? string.Empty) + (Separator ?? "=")
                    + (Value ?? string.Empty) + (InlineComment ?? string.Empty);
         }
@@ -275,6 +280,22 @@ namespace NTEServerSwitch.Core
 
             if (sectionIndex < 0)
             {
+                // 追加到文件末尾。文件末尾那行可能没有换行符，先补一个，
+                // 否则新节标题会和上一个键粘成 "Name=xxx[Conflict]"。
+                if (_lines.Count > 0 && string.IsNullOrEmpty(_lines[_lines.Count - 1].NewLine))
+                {
+                    _lines[_lines.Count - 1].NewLine = _defaultNewLine;
+                }
+                if (_lines.Count > 0 && _lines[_lines.Count - 1].Kind != IniLineKind.Blank)
+                {
+                    _lines.Add(new IniLine
+                    {
+                        Kind = IniLineKind.Blank,
+                        Dirty = true,
+                        NewLine = _defaultNewLine
+                    });
+                }
+
                 var header = new IniLine
                 {
                     Kind = IniLineKind.Section,
@@ -316,6 +337,37 @@ namespace NTEServerSwitch.Core
                 }
             }
             return false;
+        }
+
+        /// <summary>整节删掉（节标题 + 该节的所有行）。</summary>
+        public bool RemoveSection(string section)
+        {
+            int start = IndexOfSection(section);
+            if (start < 0)
+            {
+                return false;
+            }
+
+            int end = _lines.Count;
+            for (int i = start + 1; i < _lines.Count; i++)
+            {
+                if (_lines[i].Kind == IniLineKind.Section)
+                {
+                    end = i;
+                    break;
+                }
+            }
+
+            _lines.RemoveRange(start, end - start);
+
+            // 删完之后接缝处可能连出两行空白，压成一行。
+            if (start > 0 && start < _lines.Count
+                && _lines[start - 1].Kind == IniLineKind.Blank
+                && _lines[start].Kind == IniLineKind.Blank)
+            {
+                _lines.RemoveAt(start);
+            }
+            return true;
         }
 
         public int IndexOfSection(string section)

@@ -221,68 +221,93 @@ namespace NTEServerSwitch.Core
         }
     }
 
-    /// <summary>两个渠道清单的差异集，是"缓存里到底放什么"的唯一依据。</summary>
-    public sealed class ManifestDiff
+    /// <summary>单个渠道的缓存计划：要缓存哪些文件、切到该渠道时要删掉哪些文件。</summary>
+    public sealed class ChannelPlan
     {
-        public List<ManifestFileEntry> OfficialFiles { get; private set; }
+        public ServerChannel Channel { get; set; }
 
-        public List<ManifestFileEntry> BilibiliFiles { get; private set; }
+        public List<ManifestFileEntry> Files { get; set; }
 
-        public List<string> OfficialRemovePaths { get; private set; }
+        public List<string> RemovePaths { get; set; }
+    }
 
-        public List<string> BilibiliRemovePaths { get; private set; }
-
-        public static ManifestDiff Compute(FileList official, FileList bilibili)
+    /// <summary>
+    /// 多份清单之间的差异集，是"缓存里到底放什么"的唯一依据。
+    /// 对每个渠道 C：
+    ///   Files        = C 里跟其它任何一份清单内容不同、或者别人根本没有的文件（切进 C 时必须写）；
+    ///   RemovePaths  = 别的渠道有、C 没有的文件（切进 C 时必须删，避免残留别区专属资源）。
+    /// 不足两份清单时无法比较，返回空结果（调用方会退化成"只改配置"）。
+    /// </summary>
+    public static class ManifestDiff
+    {
+        public static Dictionary<ChannelId, ChannelPlan> Compute(IDictionary<ServerChannel, FileList> lists)
         {
-            if (official == null || bilibili == null)
+            var plans = new Dictionary<ChannelId, ChannelPlan>();
+            if (lists == null || lists.Count < 2)
             {
-                throw new ArgumentNullException("official");
+                return plans;
             }
 
-            var diff = new ManifestDiff
+            var keys = new List<ServerChannel>(lists.Keys);
+            foreach (ServerChannel channel in keys)
             {
-                OfficialFiles = new List<ManifestFileEntry>(),
-                BilibiliFiles = new List<ManifestFileEntry>(),
-                OfficialRemovePaths = new List<string>(),
-                BilibiliRemovePaths = new List<string>()
-            };
+                plans[channel.Id] = new ChannelPlan
+                {
+                    Channel = channel,
+                    Files = new List<ManifestFileEntry>(),
+                    RemovePaths = new List<string>()
+                };
+            }
 
-            var allPaths = new HashSet<string>(official.ByPath.Keys, StringComparer.OrdinalIgnoreCase);
-            allPaths.UnionWith(bilibili.ByPath.Keys);
-
-            foreach (string path in allPaths.OrderBy(p => p, StringComparer.OrdinalIgnoreCase))
+            var paths = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (FileList list in lists.Values)
             {
-                ManifestFileEntry inOfficial;
-                ManifestFileEntry inBilibili;
-                bool hasOfficial = official.ByPath.TryGetValue(path, out inOfficial);
-                bool hasBilibili = bilibili.ByPath.TryGetValue(path, out inBilibili);
+                paths.UnionWith(list.ByPath.Keys);
+            }
 
-                if (hasOfficial && hasBilibili && HashUtil.Md5Equals(inOfficial.Checksum, inBilibili.Checksum))
+            foreach (string path in paths)
+            {
+                foreach (ServerChannel channel in keys)
                 {
-                    continue;
+                    ManifestFileEntry entry;
+                    if (!lists[channel].ByPath.TryGetValue(path, out entry))
+                    {
+                        continue;
+                    }
+                    foreach (ServerChannel other in keys)
+                    {
+                        if (ReferenceEquals(other, channel))
+                        {
+                            continue;
+                        }
+                        ManifestFileEntry otherEntry;
+                        if (!lists[other].ByPath.TryGetValue(path, out otherEntry) ||
+                            !HashUtil.Md5Equals(entry.Checksum, otherEntry.Checksum))
+                        {
+                            plans[channel.Id].Files.Add(entry);
+                            break;
+                        }
+                    }
                 }
 
-                if (hasOfficial)
+                foreach (ServerChannel channel in keys)
                 {
-                    diff.OfficialFiles.Add(inOfficial);
-                }
-                else
-                {
-                    // 只在 B 服清单里：切到官服时必须删掉
-                    diff.OfficialRemovePaths.Add(path);
-                }
-
-                if (hasBilibili)
-                {
-                    diff.BilibiliFiles.Add(inBilibili);
-                }
-                else
-                {
-                    diff.BilibiliRemovePaths.Add(path);
+                    if (lists[channel].ByPath.ContainsKey(path))
+                    {
+                        continue;
+                    }
+                    foreach (ServerChannel other in keys)
+                    {
+                        if (!ReferenceEquals(other, channel) && lists[other].ByPath.ContainsKey(path))
+                        {
+                            plans[channel.Id].RemovePaths.Add(path);
+                            break;
+                        }
+                    }
                 }
             }
 
-            return diff;
+            return plans;
         }
     }
 }

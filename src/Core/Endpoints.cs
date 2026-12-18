@@ -1,73 +1,36 @@
 using System;
-using System.IO;
-using System.Text.RegularExpressions;
 
 namespace NTEServerSwitch.Core
 {
     /// <summary>
-    /// 从本地 Config.ini 推导两个渠道的 CDN 地址；推导不出来时退回已知常量。
-    /// CDN 结构：
-    ///   https://yhcdn1.wmupd.com/hd/{publish_ob|publish_ob_B}/launcher/Version.ini
-    ///   Version.ini 里的 FileListURL 指向 {版本目录}/AllFiles.xml
-    ///   单个文件下载 = AllFiles.xml 所在目录 + 文件路径 + ".zip"
+    /// 按渠道拼 CDN 地址。四个区各用各的 CDN：
+    ///   官服    https://yhcdn1.wmupd.com/hd/publish_ob/launcher/Version.ini
+    ///   B服     https://yhcdn1.wmupd.com/hd/publish_ob_B/launcher/Version.ini
+    ///   国际服  https://ntecdn1.perfectworld.com/hd/publish_PC/launcher/Version.ini
+    ///   台服    https://patchnte1.iwplay.com.tw/hd/OBpublish_PC/launcher/Version.ini
+    /// Version.ini 里的 FileListURL 指向 {版本目录}/AllFiles.xml
+    /// 单个文件下载 = AllFiles.xml 所在目录 + 文件路径 + ".zip"
     /// </summary>
     public static class Endpoints
     {
-        public const string PrimaryCdn = "https://yhcdn1.wmupd.com";
-        public const string BackupCdn = "https://yhcdn2.wmupd.com";
-
-        private static readonly Regex BranchToken =
-            new Regex("publish_ob(?:_B)?(?![A-Za-z0-9_])", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-
-        /// <summary>把任意一个渠道的 URL 改写成目标渠道的 URL。</summary>
-        public static string BuildBranchUrl(string url, ServerChannel channel)
+        /// <summary>主 CDN 上的 Version.ini。</summary>
+        public static string VersionIniUrl(ServerChannel channel)
         {
-            if (string.IsNullOrEmpty(url))
+            if (channel == null)
             {
                 return string.Empty;
             }
-            return BranchToken.Replace(url, channel.Branch);
+            return channel.PrimaryCdn.TrimEnd('/') + "/hd/" + channel.Branch + "/launcher/Version.ini";
         }
 
-        public static string VersionIniUrl(IniFile config, ServerChannel channel)
+        /// <summary>备用 CDN 上的 Version.ini。</summary>
+        public static string BackupVersionIniUrl(ServerChannel channel)
         {
-            return ResolveVersionIniUrl(config, channel, false);
-        }
-
-        public static string BackupVersionIniUrl(IniFile config, ServerChannel channel)
-        {
-            return ResolveVersionIniUrl(config, channel, true);
-        }
-
-        private static string ResolveVersionIniUrl(IniFile config, ServerChannel channel, bool backup)
-        {
-            string hint = null;
-            if (config != null)
+            if (channel == null)
             {
-                hint = backup
-                    ? config.Get("UPDATE_CONFIG", "BackupVersionURL")
-                    : config.Get("VERSION", "VersionInfoFileURL");
+                return string.Empty;
             }
-
-            if (!string.IsNullOrEmpty(hint) && hint.IndexOf("launcher", StringComparison.OrdinalIgnoreCase) >= 0)
-            {
-                return BuildBranchUrl(hint.Trim(), channel);
-            }
-
-            // 注意：branch 只能来自 channel。若用配置里的 Branch= 反推，官服配置会推出两渠道同一个地址。
-            string branch = channel.Branch;
-            string backupServer = null;
-            if (config != null)
-            {
-                backupServer = config.Get("UPDATE_CONFIG", "BackupServer");
-            }
-
-            string cdn = backup ? BackupCdn : PrimaryCdn;
-            if (backup && !string.IsNullOrEmpty(backupServer))
-            {
-                cdn = backupServer.Trim().TrimEnd('/');
-            }
-            return cdn + "/hd/" + branch + "/launcher/Version.ini";
+            return channel.BackupCdn.TrimEnd('/') + "/hd/" + channel.Branch + "/launcher/Version.ini";
         }
 
         /// <summary>取 URL 所在目录（去掉最后一段和查询串）。</summary>

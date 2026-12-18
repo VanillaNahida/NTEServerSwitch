@@ -1,8 +1,8 @@
 <Window x:Class="NTEServerSwitch.MainWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="异环官服B服切换器" Height="450" Width="640"
-        MinHeight="450" MinWidth="600"
+        Title="异环切服器" Height="540" Width="640"
+        MinHeight="540" MinWidth="600"
         WindowStartupLocation="CenterScreen"
         ResizeMode="CanResize">
     <Grid Margin="20">
@@ -41,15 +41,33 @@
                            TextWrapping="Wrap" Text="官服缓存：尚未建立"/>
                 <TextBlock x:Name="BilibiliCacheText" FontSize="12" Foreground="#FF555555"
                            TextWrapping="Wrap" Margin="0,4,0,0" Text="B服缓存：尚未建立"/>
+                <TextBlock x:Name="GlobalCacheText" FontSize="12" Foreground="#FF555555"
+                           TextWrapping="Wrap" Margin="0,4,0,0" Text="国际服缓存：尚未建立"/>
+                <TextBlock x:Name="TaiwanCacheText" FontSize="12" Foreground="#FF555555"
+                           TextWrapping="Wrap" Margin="0,4,0,0" Text="台服缓存：尚未建立"/>
             </StackPanel>
         </Border>
 
-        <StackPanel Grid.Row="3" Orientation="Horizontal" HorizontalAlignment="Center"
-                    Margin="0,16,0,0">
-            <Button x:Name="SwitchToOfficialButton" Content="一键切官服" Width="130"
-                    Click="SwitchToOfficialButton_Click"/>
-            <Button x:Name="SwitchToBButton" Content="一键切B服" Width="130"
-                    Click="SwitchToBButton_Click"/>
+        <StackPanel Grid.Row="3" Margin="0,16,0,0">
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Center">
+                <Button x:Name="SwitchToOfficialButton" Content="一键切官服" Width="112"
+                        Click="SwitchToOfficialButton_Click"/>
+                <Button x:Name="SwitchToBButton" Content="一键切B服" Width="112" Margin="8,0,0,0"
+                        Click="SwitchToBButton_Click"/>
+                <Button x:Name="SwitchToGlobalButton" Content="一键切国际服" Width="112" Margin="8,0,0,0"
+                        Click="SwitchToGlobalButton_Click"/>
+                <Button x:Name="SwitchToTaiwanButton" Content="一键切台服" Width="112" Margin="8,0,0,0"
+                        Click="SwitchToTaiwanButton_Click"/>
+            </StackPanel>
+            <TextBlock Text="国际服、台服的切换逻辑，实验性功能不保证可用"
+                       FontSize="13" Foreground="#FF995000" TextAlignment="Center"
+                       TextWrapping="Wrap" Margin="0,4,0,0"/>
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,8,0,0">
+                <Button x:Name="LaunchGameButton" Content="启动游戏" Width="160" Height="34" FontSize="14"
+                        Click="LaunchGameButton_Click"/>
+                <Button x:Name="RefreshShortcutButton" Content="刷新快捷方式" Width="130" Height="34"
+                        Margin="10,0,0,0" FontSize="14" Click="RefreshShortcutButton_Click"/>
+            </StackPanel>
         </StackPanel>
 
         <StackPanel Grid.Row="4" Margin="0,16,0,0">
