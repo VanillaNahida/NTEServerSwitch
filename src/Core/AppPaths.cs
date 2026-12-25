@@ -39,6 +39,12 @@ namespace NTEServerSwitch.Core
             get { return Path.Combine(BaseDirectory, "logs"); }
         }
 
+        /// <summary>用户配置文件：&lt;exe目录&gt;\AppConfig.json</summary>
+        public static string ConfigFilePath
+        {
+            get { return Path.Combine(BaseDirectory, "AppConfig.json"); }
+        }
+
         public static string StateFilePath
         {
             get { return Path.Combine(CacheRoot, "state.json"); }

@@ -39,6 +39,9 @@ namespace NTEServerSwitch.Core
 
     public sealed class ChannelCacheReport
     {
+        /// <summary>该区服是否在设置里勾选了缓存资源；没勾选的永远不算就绪。</summary>
+        public bool Enabled { get; set; }
+
         public bool Ready { get; set; }
 
         public bool DownloadFailed { get; set; }
@@ -137,11 +140,25 @@ namespace NTEServerSwitch.Core
         }
 
         public async Task<SyncReport> SyncAsync(string gameRoot, bool forceRefresh,
+                                               IList<ServerChannel> enabledChannels,
                                                IProgress<SyncProgress> progress, CancellationToken token)
         {
             var report = new SyncReport { VersionMatches = true };
             CacheState state = _cache.LoadState();
             report.State = state;
+
+            List<ServerChannel> channels = NormalizeChannels(enabledChannels);
+            DropDisabledChannels(state, channels);
+
+            // 差异文件是两份清单比对出来的，少于两个区服就什么都算不出来。
+            if (channels.Count < 2)
+            {
+                report.Success = false;
+                report.Message = "至少要在设置里勾选两个区服的资源缓存，本次只修改配置文件。";
+                _log.Warn(report.Message);
+                Describe(report, state, channels);
+                return report;
+            }
 
             string launcherRoot = GameInstall.FindLauncherRoot(gameRoot);
             IniFile localIni = null;
@@ -169,21 +186,21 @@ namespace NTEServerSwitch.Core
             }
 
             Report(progress, "检查更新", "正在获取版本信息…", -1);
-            Dictionary<ChannelId, VersionInfo> versions = await GetVersionInfosAsync(token).ConfigureAwait(false);
+            Dictionary<ChannelId, VersionInfo> versions = await GetVersionInfosAsync(channels, token).ConfigureAwait(false);
             if (versions.Count == 0)
             {
                 report.Success = false;
                 report.NetworkAvailable = false;
                 report.Message = "无法连接更新服务器，本次只修改配置文件。";
                 _log.Error(report.Message);
-                Describe(report, state);
+                Describe(report, state, channels);
                 return report;
             }
 
             report.NetworkAvailable = true;
-            if (versions.Count < ServerChannel.All.Length)
+            if (versions.Count < channels.Count)
             {
-                _log.Warn("有 " + (ServerChannel.All.Length - versions.Count) + " 个区的清单没拿到，这些区本次只能改配置。");
+                _log.Warn("有 " + (channels.Count - versions.Count) + " 个区的清单没拿到，这些区本次只能改配置。");
             }
 
             VersionInfo reference;
@@ -206,7 +223,7 @@ namespace NTEServerSwitch.Core
             }
 
             bool needRefresh = forceRefresh;
-            foreach (ServerChannel channel in ServerChannel.All)
+            foreach (ServerChannel channel in channels)
             {
                 VersionInfo remote;
                 if (versions.TryGetValue(channel.Id, out remote) && !StateMatches(state, channel, remote))
@@ -214,7 +231,7 @@ namespace NTEServerSwitch.Core
                     needRefresh = true;
                 }
             }
-            if (!needRefresh && CacheIncomplete(state))
+            if (!needRefresh && CacheIncomplete(state, channels))
             {
                 needRefresh = true;
             }
@@ -228,7 +245,8 @@ namespace NTEServerSwitch.Core
             {
                 try
                 {
-                    await RefreshAsync(launcherRoot, state, versions, report, progress, token).ConfigureAwait(false);
+                    await RefreshAsync(launcherRoot, state, versions, report, progress, channels, token)
+                        .ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
                 {
@@ -240,7 +258,7 @@ namespace NTEServerSwitch.Core
                     report.Message = "更新资源缓存失败，本次只修改配置文件。（" + ex.Message + "）";
                     _log.Error(report.Message);
                     _log.Exception("资源缓存更新异常：", ex);
-                    Describe(report, state);
+                    Describe(report, state, channels);
                     return report;
                 }
             }
@@ -249,7 +267,7 @@ namespace NTEServerSwitch.Core
                 _log.Success("资源缓存已是最新（" + (report.ReferenceVersion ?? "?") + "）。");
             }
 
-            Describe(report, state);
+            Describe(report, state, channels);
             report.Success = report.DownloadFailed.Count == 0;
             if (!report.Success)
             {
@@ -279,13 +297,71 @@ namespace NTEServerSwitch.Core
             return false;
         }
 
-        /// <summary>四个区并发取 Version.ini；主 CDN 失败的再用备用 CDN 试一次。</summary>
-        private async Task<Dictionary<ChannelId, VersionInfo>> GetVersionInfosAsync(CancellationToken token)
+        /// <summary>把设置里勾选的区服按界面顺序理一遍；传空就退回默认的官服 + B服。</summary>
+        private static List<ServerChannel> NormalizeChannels(IList<ServerChannel> enabledChannels)
+        {
+            var result = new List<ServerChannel>();
+            if (enabledChannels != null)
+            {
+                foreach (ServerChannel channel in ServerChannel.All)
+                {
+                    if (enabledChannels.Contains(channel))
+                    {
+                        result.Add(channel);
+                    }
+                }
+            }
+            if (result.Count == 0)
+            {
+                result.Add(ServerChannel.Official);
+                result.Add(ServerChannel.Bilibili);
+            }
+            return result;
+        }
+
+        /// <summary>
+        /// 没勾选缓存的区服，连缓存目录带 state 里的那份计划一起清掉。
+        /// 留着只会白占硬盘，而且清单会慢慢过期，反倒让界面以为它还能用。
+        /// </summary>
+        private void DropDisabledChannels(CacheState state, IList<ServerChannel> channels)
+        {
+            var dropped = new List<ServerChannel>();
+            foreach (ServerChannel channel in ServerChannel.All)
+            {
+                if (channels.Contains(channel))
+                {
+                    continue;
+                }
+                bool hadState = state.Channels != null && state.Channels.Remove(channel.CacheFolderName);
+                if (hadState || Directory.Exists(AppPaths.ChannelDirectory(channel)))
+                {
+                    dropped.Add(channel);
+                }
+                _cache.ClearChannel(channel);
+            }
+
+            if (dropped.Count == 0)
+            {
+                return;
+            }
+
+            _cache.SaveState(state);
+            var names = new List<string>();
+            foreach (ServerChannel channel in dropped)
+            {
+                names.Add(channel.DisplayName);
+            }
+            _log.Info("已停用 " + string.Join("、", names) + " 的资源缓存，对应的缓存文件已清理。");
+        }
+
+        /// <summary>按设置勾选的区服并发取 Version.ini；主 CDN 失败的再用备用 CDN 试一次。</summary>
+        private async Task<Dictionary<ChannelId, VersionInfo>> GetVersionInfosAsync(IList<ServerChannel> channels,
+                                                                                  CancellationToken token)
         {
             var versions = new Dictionary<ChannelId, VersionInfo>();
 
             var first = new List<Task>();
-            foreach (ServerChannel channel in ServerChannel.All)
+            foreach (ServerChannel channel in channels)
             {
                 string url = Endpoints.VersionIniUrl(channel);
                 _log.Info(channel.DisplayName + " 版本地址：" + url);
@@ -294,7 +370,7 @@ namespace NTEServerSwitch.Core
             await Task.WhenAll(first).ConfigureAwait(false);
 
             var retry = new List<Task>();
-            foreach (ServerChannel channel in ServerChannel.All)
+            foreach (ServerChannel channel in channels)
             {
                 if (versions.ContainsKey(channel.Id))
                 {
@@ -334,10 +410,10 @@ namespace NTEServerSwitch.Core
             }
         }
 
-        /// <summary>缓存里少了文件（被手动删掉/上次下载失败）也要重建。</summary>
-        private bool CacheIncomplete(CacheState state)
+        /// <summary>缓存里少了文件（被手动删掉/上次下载失败）也要重建。只看勾选了缓存的区服。</summary>
+        private bool CacheIncomplete(CacheState state, IList<ServerChannel> channels)
         {
-            foreach (ServerChannel channel in ServerChannel.All)
+            foreach (ServerChannel channel in channels)
             {
                 ChannelCacheState cached = state.GetChannel(channel);
                 if (cached == null || !cached.HasFiles)
@@ -370,12 +446,13 @@ namespace NTEServerSwitch.Core
 
         private async Task RefreshAsync(string launcherRoot, CacheState state,
                                         Dictionary<ChannelId, VersionInfo> versions, SyncReport report,
-                                        IProgress<SyncProgress> progress, CancellationToken token)
+                                        IProgress<SyncProgress> progress, IList<ServerChannel> channels,
+                                        CancellationToken token)
         {
             Report(progress, "检查更新", "正在下载文件清单…", -1);
 
             var lists = new Dictionary<ServerChannel, FileList>();
-            foreach (ServerChannel channel in ServerChannel.All)
+            foreach (ServerChannel channel in channels)
             {
                 VersionInfo version;
                 if (!versions.TryGetValue(channel.Id, out version))
@@ -426,7 +503,7 @@ namespace NTEServerSwitch.Core
             int seeded = SeedFromLocal(launcherRoot, newState);
 
             var pending = new List<DownloadItem>();
-            foreach (ServerChannel channel in ServerChannel.All)
+            foreach (ServerChannel channel in channels)
             {
                 ChannelCacheState cached = newState.GetChannel(channel);
                 if (cached == null)
@@ -491,7 +568,7 @@ namespace NTEServerSwitch.Core
             }
 
             Report(progress, "检查缓存", "正在清理过期文件…", -1);
-            foreach (ServerChannel channel in ServerChannel.All)
+            foreach (ServerChannel channel in channels)
             {
                 ChannelCacheState cached = newState.GetChannel(channel);
                 if (cached == null || cached.Files == null)
@@ -723,19 +800,27 @@ namespace NTEServerSwitch.Core
             }
         }
 
-        private void Describe(SyncReport report, CacheState state)
+        private void Describe(SyncReport report, CacheState state, IList<ServerChannel> channels)
         {
             report.Channels.Clear();
             foreach (ServerChannel channel in ServerChannel.All)
             {
-                report.Channels[channel.Id] = DescribeChannel(report, state, channel);
+                bool enabled = channels.Contains(channel);
+                report.Channels[channel.Id] = DescribeChannel(report, state, channel, enabled);
             }
             report.State = state;
         }
 
-        private ChannelCacheReport DescribeChannel(SyncReport report, CacheState state, ServerChannel channel)
+        private ChannelCacheReport DescribeChannel(SyncReport report, CacheState state, ServerChannel channel,
+                                                   bool enabled)
         {
-            var info = new ChannelCacheReport();
+            var info = new ChannelCacheReport { Enabled = enabled };
+            if (!enabled)
+            {
+                info.Message = "未启用缓存";
+                return info;
+            }
+
             ChannelCacheState cached = state.GetChannel(channel);
             if (cached == null || !cached.HasFiles)
             {

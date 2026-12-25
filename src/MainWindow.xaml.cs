@@ -20,6 +20,7 @@ namespace NTEServerSwitch
 
         private readonly ResourceCache _cache = new ResourceCache();
         private readonly LogService _log = LogService.Instance;
+        private readonly AppConfig _config = AppConfig.Load();
 
         private ResourceSyncer _syncer;
         private SwitchService _switchService;
@@ -30,6 +31,8 @@ namespace NTEServerSwitch
         private CancellationTokenSource _cancellation;
         private LogWindow _logWindow;
         private bool _busy;
+        /// <summary>当前这一轮忙的是资源同步（而不是切换），改设置时可以安全地把它停掉重来。</summary>
+        private bool _syncing;
         private string _gamePath = string.Empty;
 
         public MainWindow()
@@ -44,6 +47,7 @@ namespace NTEServerSwitch
 
             _gamePath = DetectGamePath();
             ApplyGamePath(_gamePath);
+            RefreshChannelButtons();
 
             Loaded += OnWindowLoaded;
         }
@@ -56,6 +60,13 @@ namespace NTEServerSwitch
 
             // 版本检查走后台，失败不打扰用户；跟资源检查并行跑，谁也不等谁。
             _ = RunUpdateCheckAsync(true);
+
+            if (_config.IsFirstRun)
+            {
+                // 第一次运行：先问清楚要缓存哪些区服，再按选择去下载，省得白下一堆用不上的资源。
+                _log.Info("首次启动，弹出资源缓存选项。");
+                ShowSettingsDialog(true);
+            }
 
             if (string.IsNullOrEmpty(_gamePath))
             {
@@ -235,10 +246,16 @@ namespace NTEServerSwitch
             BilibiliCacheText.Text = BuildCacheLine(ServerChannel.Bilibili, _state);
             GlobalCacheText.Text = BuildCacheLine(ServerChannel.Global, _state);
             TaiwanCacheText.Text = BuildCacheLine(ServerChannel.Taiwan, _state);
+            RefreshChannelButtons();
         }
 
         private string BuildCacheLine(ServerChannel channel, CacheState state)
         {
+            if (!_config.IsEnabled(channel))
+            {
+                return channel.DisplayName + "缓存：未启用（在设置里勾选后才会下载）";
+            }
+
             ChannelCacheState cached = state == null ? null : state.GetChannel(channel);
             if (cached == null || !cached.HasFiles)
             {
@@ -264,6 +281,57 @@ namespace NTEServerSwitch
             BilibiliCacheText.Text = BuildCacheLine(ServerChannel.Bilibili, report.State);
             GlobalCacheText.Text = BuildCacheLine(ServerChannel.Global, report.State);
             TaiwanCacheText.Text = BuildCacheLine(ServerChannel.Taiwan, report.State);
+            RefreshChannelButtons();
+        }
+
+        // ---------- 切换按钮的就绪状态 ----------
+
+        /// <summary>
+        /// 这个区服的缓存能不能直接拿来切：设置里勾了、state 里有清单、而且一个文件都不缺。
+        /// 三个条件缺一不可，缺了按钮就是灰的。
+        /// </summary>
+        private bool IsCacheReady(ServerChannel channel)
+        {
+            if (!_config.IsEnabled(channel))
+            {
+                return false;
+            }
+
+            ChannelCacheState cached = _state == null ? null : _state.GetChannel(channel);
+            if (cached == null || !cached.HasFiles)
+            {
+                return false;
+            }
+            return _cache.CountMissing(channel, cached) == 0;
+        }
+
+        private void RefreshChannelButtons()
+        {
+            SetChannelButton(SwitchToOfficialButton, ServerChannel.Official);
+            SetChannelButton(SwitchToBButton, ServerChannel.Bilibili);
+            SetChannelButton(SwitchToGlobalButton, ServerChannel.Global);
+            SetChannelButton(SwitchToTaiwanButton, ServerChannel.Taiwan);
+        }
+
+        /// <summary>
+        /// 灰态只是变色，IsEnabled 仍然跟着 _busy 走 ——
+        /// 灰着的按钮照样能点，好让用户知道为什么点不动、下一步该干什么。
+        /// </summary>
+        private void SetChannelButton(System.Windows.Controls.Button button, ServerChannel channel)
+        {
+            if (IsCacheReady(channel))
+            {
+                button.ClearValue(System.Windows.Controls.Control.ForegroundProperty);
+                button.ClearValue(OpacityProperty);
+                button.ToolTip = channel.DisplayName + "的资源已缓存，可以直接切换。";
+                return;
+            }
+
+            button.Foreground = Brushes.Gray;
+            button.Opacity = 0.55;
+            button.ToolTip = _config.IsEnabled(channel)
+                ? channel.DisplayName + "的资源还没缓存完整，点「更新资源」补全后才能切换。"
+                : "设置里没有勾选" + channel.DisplayName + "的资源缓存，所以暂时不能切换。";
         }
 
         private static Brush CreateBrush(string color)
@@ -302,6 +370,7 @@ namespace NTEServerSwitch
                 WorkProgressBar.IsIndeterminate = false;
                 WorkProgressBar.Value = 0;
                 WorkProgressText.Text = string.Empty;
+                RefreshChannelButtons();
             }
             if (!string.IsNullOrEmpty(message))
             {
@@ -450,12 +519,14 @@ namespace NTEServerSwitch
 
             SetBusy(true, forceRefresh ? "正在更新资源缓存…" : "正在检查资源更新…");
             _cancellation = new CancellationTokenSource();
+            _syncing = true;
             var progress = new Progress<SyncProgress>(OnProgress);
             int started = Environment.TickCount;
 
             try
             {
-                SyncReport report = await _syncer.SyncAsync(_gamePath, forceRefresh, progress, _cancellation.Token);
+                SyncReport report = await _syncer.SyncAsync(_gamePath, forceRefresh, _config.EnabledChannels(),
+                                                            progress, _cancellation.Token);
                 _report = report;
                 _state = report.State;
                 UpdateCacheLines(report);
@@ -489,6 +560,8 @@ namespace NTEServerSwitch
                 }
                 SetBusy(false, null);
                 UpdateServerStatus();
+                // 放在最后：等界面彻底收尾了再放行，改设置的那条流程才会接着开下一轮
+                _syncing = false;
             }
         }
 
@@ -505,22 +578,80 @@ namespace NTEServerSwitch
 
         private async void SwitchToOfficialButton_Click(object sender, RoutedEventArgs e)
         {
-            await SwitchAsync(ServerChannel.Official);
+            await SwitchFromButtonAsync(ServerChannel.Official);
         }
 
         private async void SwitchToBButton_Click(object sender, RoutedEventArgs e)
         {
-            await SwitchAsync(ServerChannel.Bilibili);
+            await SwitchFromButtonAsync(ServerChannel.Bilibili);
         }
 
         private async void SwitchToGlobalButton_Click(object sender, RoutedEventArgs e)
         {
-            await SwitchAsync(ServerChannel.Global);
+            await SwitchFromButtonAsync(ServerChannel.Global);
         }
 
         private async void SwitchToTaiwanButton_Click(object sender, RoutedEventArgs e)
         {
-            await SwitchAsync(ServerChannel.Taiwan);
+            await SwitchFromButtonAsync(ServerChannel.Taiwan);
+        }
+
+        /// <summary>按钮能点不等于能切：缓存没准备好就只给提示，不动游戏文件。</summary>
+        private async Task SwitchFromButtonAsync(ServerChannel target)
+        {
+            if (_busy)
+            {
+                return;
+            }
+            if (!IsCacheReady(target))
+            {
+                PromptCacheNotReady(target);
+                return;
+            }
+            await SwitchAsync(target);
+        }
+
+        private void PromptCacheNotReady(ServerChannel target)
+        {
+            if (!_config.IsEnabled(target))
+            {
+                MessageBoxResult answer = MessageBox.Show(this,
+                    target.DisplayName + "的资源缓存没有启用，所以这个按钮现在是灰色的。" + Environment.NewLine +
+                    Environment.NewLine +
+                    "要用的话，先在设置里勾选" + target.DisplayName + "，再点「更新资源」把差异文件下载下来。" +
+                    Environment.NewLine + Environment.NewLine +
+                    "现在去设置里勾选吗？",
+                    "资源缓存未启用", MessageBoxButton.YesNo, MessageBoxImage.Information, MessageBoxResult.Yes);
+                if (answer == MessageBoxResult.Yes)
+                {
+                    ShowSettingsDialog(false);
+                }
+                return;
+            }
+
+            int missing;
+            ChannelCacheState cached = _state == null ? null : _state.GetChannel(target);
+            if (cached == null || !cached.HasFiles)
+            {
+                missing = -1;
+            }
+            else
+            {
+                _cache.MeasureReadyBytes(target, cached, out missing);
+            }
+
+            string detail = missing < 0 ? "还没有下载过" : "缺 " + missing + " 个文件";
+            MessageBoxResult go = MessageBox.Show(this,
+                target.DisplayName + "的资源缓存还没准备好（" + detail + "），所以这个按钮现在是灰色的。" +
+                Environment.NewLine + Environment.NewLine +
+                "点「更新资源」联网补全（" + EstimateText(target) + "）之后就能切换。" +
+                Environment.NewLine + Environment.NewLine +
+                "现在开始更新吗？",
+                "资源缓存不完整", MessageBoxButton.YesNo, MessageBoxImage.Information, MessageBoxResult.Yes);
+            if (go == MessageBoxResult.Yes)
+            {
+                _ = SyncAsync(true);
+            }
         }
 
         /// <summary>差异缓存的体量，只用来给用户一个心理预期。</summary>
@@ -573,7 +704,7 @@ namespace NTEServerSwitch
             }
 
             ChannelCacheReport cacheReport = report == null ? null : report.ForChannel(target);
-            bool cacheReady = versionMatches && cacheReport != null && cacheReport.Ready;
+            bool cacheReady = versionMatches && cacheReport != null && cacheReport.Enabled && cacheReport.Ready;
 
             if (!cacheReady)
             {
@@ -589,7 +720,7 @@ namespace NTEServerSwitch
                     report = _report;
                     versionMatches = report == null || report.VersionMatches;
                     cacheReport = report == null ? null : report.ForChannel(target);
-                    cacheReady = versionMatches && cacheReport != null && cacheReport.Ready;
+                    cacheReady = versionMatches && cacheReport != null && cacheReport.Enabled && cacheReport.Ready;
                 }
             }
 
@@ -796,6 +927,72 @@ namespace NTEServerSwitch
         {
             var window = new AboutWindow { Owner = this };
             window.ShowDialog();
+        }
+
+        // ---------- 设置 ----------
+
+        private void SettingsButton_Click(object sender, RoutedEventArgs e)
+        {
+            ShowSettingsDialog(false);
+        }
+
+        /// <summary>
+        /// 弹设置窗口。更新途中也允许打开：改完勾选就把这一轮停掉，按新选择重新开始，
+        /// 免得用户下了一堆积压的、自己根本不需要的资源。
+        /// </summary>
+        private void ShowSettingsDialog(bool firstRun)
+        {
+            var window = new SettingsWindow(_config, firstRun) { Owner = this };
+            if (window.ShowDialog() != true)
+            {
+                return;
+            }
+            if (!window.Changed)
+            {
+                if (firstRun)
+                {
+                    _log.Info("首次启动没有改动勾选，按默认设置继续。");
+                }
+                return;
+            }
+
+            _log.Info("缓存资源设置改为：" + _config.Describe() + "。");
+            // 旧报告里还带着改之前的清单，留着会让按钮和缓存行显示成上一次的状态
+            _report = null;
+
+            if (_busy && _syncing)
+            {
+                SetStatus("设置已更新，正在按新的勾选重新开始…");
+                if (_cancellation != null)
+                {
+                    _cancellation.Cancel();
+                }
+                _ = RestartSyncAsync();
+                return;
+            }
+
+            if (_busy)
+            {
+                // 正在切换游戏文件，这时候中断会留下半套资源，等它做完再刷新界面
+                SetStatus("设置已保存，本次切换完成后生效。");
+                ShowStateFromDisk();
+                return;
+            }
+
+            ShowStateFromDisk();
+            _ = SyncAsync(false);
+        }
+
+        /// <summary>等被取消的那一轮彻底收尾（_syncing 放掉）再重新开一轮，避免两轮抢同一份缓存。</summary>
+        private async Task RestartSyncAsync()
+        {
+            while (_syncing)
+            {
+                await Task.Delay(120);
+            }
+            SetStatus("已按新的勾选重新开始…");
+            ShowStateFromDisk();
+            await SyncAsync(false);
         }
     }
 }

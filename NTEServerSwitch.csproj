@@ -11,7 +11,7 @@
     <RootNamespace>NTEServerSwitch</RootNamespace>
     <!-- 版本号只写这一处：AssemblyVersion / FileVersion / InformationalVersion 全由它派生，
          编译时也可以用 dotnet build -p:Version=1.0.0 直接覆盖（关于页读的就是 InformationalVersion） -->
-    <Version>1.2.2</Version>
+    <Version>1.2.3</Version>
     <!-- 不把 git 提交号拼到 InformationalVersion 后面，否则关于页会显示 1.0.0+3f9a1c2 -->
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <Company>哔哩哔哩@香草味的纳西妲喵</Company>
